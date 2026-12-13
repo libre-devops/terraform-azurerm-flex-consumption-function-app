@@ -71,14 +71,14 @@ matters: every one of those defaults has an explicit override.
   VNet integration, and plan-time enforcement of the rules ARM only tells you about at apply
   (storage auth pairings, the flex instance memory sizes, CORS wildcard versus credentials).
 
-Requires Terraform >= 1.9 and azurerm >= 4.0.
+Requires Terraform >= 1.17 and azurerm >= 5.0.
 
 ## Usage
 
 ```hcl
 module "flex_function_app" {
   source  = "libre-devops/flex-consumption-function-app/azurerm"
-  version = "~> 4.0"
+  version = "~> 5.0"
 
   resource_group_id = module.rg.ids["rg-ldo-uks-prd-001"]
   location          = "uksouth"
@@ -95,6 +95,18 @@ module "flex_function_app" {
   }
 }
 ```
+
+## Upgrading from 4.x
+
+Version 5 of this module requires azurerm `>= 5.0.0, < 6.0.0`. No input is renamed or removed, so a
+4.x call works unchanged. azurerm 5 changed nothing in the flex function app or service plan. On
+the storage account it changed the default of `allow_nested_items_to_be_public` to `false` and
+dropped TLS 1.0 and 1.1, and the deployment container now needs `storage_account_id`; the module
+already set `false`, `TLS1_2` and `storage_account_id`, so nothing changes.
+
+azurerm 5 registers no resource providers by default. The module's resources need `Microsoft.Web`,
+`Microsoft.Storage`, `Microsoft.ManagedIdentity` and `Microsoft.Authorization` (for the role
+assignments); list them in the provider's `resource_providers_to_register`, as the examples do.
 
 ## Examples
 

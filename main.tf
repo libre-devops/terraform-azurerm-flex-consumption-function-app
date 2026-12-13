@@ -6,7 +6,6 @@ locals {
 
   # Storage shape per app.
   storage_create_apps = { for k, a in var.function_apps : k => a if a.create_storage_account }
-  storage_byo_apps    = { for k, a in var.function_apps : k => a if a.storage_account_id != null }
 
   # A storage account name must be 3-24 lower alphanumerics and globally unique; the derived
   # default flattens the app key. Callers override storage_account_name when it collides.
