@@ -107,9 +107,9 @@ module "flex_function_app" {
 }
 ```
 
-## Upgrading from 5.x
+## Upgrading from 5.0.0 to 5.1.0
 
-These changes follow 5.0.0. Check them against your calls before you upgrade.
+5.1.0 changes some defaults and adds validations. Check these against your calls before you upgrade.
 
 - **WebDeploy basic auth defaults off.** `webdeploy_publish_basic_authentication_enabled` now
   defaults to `false` (it passed the provider default, `true`). Existing apps are updated in
