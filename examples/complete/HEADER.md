@@ -14,10 +14,12 @@
 
 # Complete example
 
-Every feature of the module, plus the full deploy flow: a shared plan hosting two apps (keyless
+Every feature of the module's infrastructure surface: a shared plan hosting two apps (keyless
 identity auth and the keys-on connection-string opt-out side by side), Application Insights with
-AAD ingestion wired by the module, and a local FastAPI hello world packaged by Terraform and
-pushed with one-deploy, verified live by curling the endpoint until it answers. Run it with
-`just e2e complete`, which applies the stack then always destroys it.
+Entra ID ingestion wired by the module, scale tuning, and site_config. The apply builds only the
+infrastructure: this repo's CI then pushes the FastAPI hello world in `app/` with one-deploy
+(`az functionapp deployment source config-zip`) in a deploy stage of its own and curls the
+endpoint until it answers. Run it with `just e2e complete`, which applies the stack then always
+destroys it.
 
 [![Terraform Registry](https://img.shields.io/badge/registry-libre--devops-7B42BC?logo=terraform&logoColor=white)](https://registry.terraform.io/namespaces/libre-devops)

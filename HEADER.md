@@ -53,19 +53,29 @@ matters: every one of those defaults has an explicit override.
   welded to FC1, and `app_service_environment_id` is there for ASE placement. Apps that reference
   no plan get a dedicated FC1 plan automatically.
 - **Storage in three shapes.** Created (default, secure defaults throughout), bring-your-own
-  account by id (the module still builds the container and still grants the roles, because it has
-  the scope), or a raw container endpoint escape hatch where the caller owns all wiring.
+  account by id (the module still builds the deployment container, through the management plane,
+  and still grants the roles, because it has the scope; set `create_storage_container = false`
+  when you manage the container yourself, and `storage_endpoint_suffix` outside Azure public
+  cloud), or a raw container endpoint escape hatch where the caller owns all wiring. The created
+  account is `st` plus the flattened app key; a key too long for the 24-character limit is
+  trimmed in the middle so its trailing instance number survives (`-001` and `-002` apps get
+  different accounts), and two apps landing on one name fail the plan.
 - **A deploy story that works today.** The provider's `zip_deploy_file` publish path is broken
   upstream for flex (its status poll 404s on healthy apps), and an ARM-native pull deploy cannot
   work against keyless storage (one-deploy fetches `packageUri` anonymously; verified live). The
-  supported pattern is pushing the package with one-deploy from outside the resource, and the
-  complete example shows it end to end: a real FastAPI app zipped by Terraform and pushed with
-  `az functionapp deployment source config-zip`, keyed on the package hash, verified by curling
-  the endpoint. `zip_deploy_file` stays as a passthrough for when upstream fixes it (a check
-  steers you away meanwhile).
-- **Application Insights, AAD-ingestion ready.** Pass the connection string and the AI resource
-  id and the module wires the app setting, the AAD ingestion auth string, and the Monitoring
-  Metrics Publisher grant.
+  supported pattern is pushing the package with one-deploy from outside the resource after
+  apply. The examples build only the infrastructure; this repo's CI does the push in a deploy
+  stage of its own, with a fresh login: it zips each example's `app/` folder, pushes it with
+  `az functionapp deployment source config-zip`, and curls the endpoint until it answers.
+  `zip_deploy_file` stays as a passthrough for when upstream fixes it (a check steers you away
+  meanwhile). WebDeploy basic auth is off by default (the provider default is on); the
+  one-deploy push does not need it.
+- **Application Insights, Entra ID ingestion ready.** Pass the connection string and the module
+  puts it in `site_config`. Add `app_insights_id` and `grant_app_insights_metrics_publisher` and
+  the module grants Monitoring Metrics Publisher to its identity and sets the Entra ID ingestion
+  auth string; set `app_insights_metrics_publisher_granted` instead when that role is granted
+  elsewhere. Without the role the auth string is left out, because Application Insights refuses
+  Entra ID ingestion without it (403).
 - **The full resource surface.** Both auth_settings trees, site_config with CORS and IP
   restrictions, always-ready instances, sticky settings, connection strings, client certificates,
   VNet integration, and plan-time enforcement of the rules ARM only tells you about at apply
@@ -89,12 +99,46 @@ module "flex_function_app" {
       runtime_name    = "python"
       runtime_version = "3.12"
 
-      app_insights_connection_string = module.application_insights.connection_strings["appi-ldo-uks-prd-001"]
-      app_insights_id                = module.application_insights.ids["appi-ldo-uks-prd-001"]
+      app_insights_connection_string       = module.application_insights.connection_strings["appi-ldo-uks-prd-001"]
+      app_insights_id                      = module.application_insights.ids["appi-ldo-uks-prd-001"]
+      grant_app_insights_metrics_publisher = true
     }
   }
 }
 ```
+
+## Upgrading from 5.x
+
+These changes follow 5.0.0. Check them against your calls before you upgrade.
+
+- **WebDeploy basic auth defaults off.** `webdeploy_publish_basic_authentication_enabled` now
+  defaults to `false` (it passed the provider default, `true`). Existing apps are updated in
+  place to turn it off; set it to `true` if you deploy with the publishing profile.
+- **Bring-your-own storage gets its deployment container.** With `storage_account_id`, the module
+  now creates `storage_container_name` in that account, as the docs always said. If you created
+  the container yourself, set `create_storage_container = false` (or import it into
+  `azurerm_storage_container.this["<app>"]`), or the apply fails because it already exists.
+- **Storage account names for long app keys.** The derived name used to be the first 24
+  characters of `st` plus the flattened key, which dropped the instance number, so
+  `func-orders-api-ldo-uks-prd-001` and `-002` both became `stfuncordersapildouksprd`. Names
+  that fit are unchanged. A key whose derived name ran past 24 characters now keeps its
+  trailing digits (`stfuncordersapildouks001`), which renames and therefore REPLACES that
+  storage account (with its container, role assignments and deployed package). To keep the
+  existing account, pin the old name with `storage_account_name`.
+- **Entra ID ingestion needs the grant.** `APPLICATIONINSIGHTS_AUTHENTICATION_STRING` is now set
+  only with `grant_app_insights_metrics_publisher = true` (which now also requires
+  `app_insights_id`) or `app_insights_metrics_publisher_granted = true`. Apps that had the auth
+  string without the role were having their telemetry refused; they now send with the
+  connection string alone.
+- **An `APPLICATIONINSIGHTS_CONNECTION_STRING` app setting moves to `site_config`**, in any case,
+  so it no longer shows as a change on every plan.
+- **New plan-time errors** for calls that used to fail at apply or build a broken app: an app
+  with no identity on keyless created storage or on storage the module does not create without
+  `storage_access_key`, `grant_app_insights_metrics_publisher` without `app_insights_id`,
+  `create_storage_container = false` on created storage, and two apps on one storage account
+  name. The `keyless_apps_use_identity_auth` check is now one of these validations.
+- **Examples** move to PowerShell 7.6 and Node.js 24 (PowerShell 7.4 and Node.js 20 are out of
+  support on Azure Functions).
 
 ## Upgrading from 4.x
 
@@ -114,8 +158,8 @@ assignments); list them in the provider's `resource_providers_to_register`, as t
   stack arrives by default.
 - [`examples/complete`](./examples/complete) - the full infrastructure surface: a shared plan
   hosting two apps (keyless identity auth and the keys-on opt-out side by side), Application
-  Insights with AAD ingestion, scale tuning, and site_config; its FastAPI package deploys in the
-  pipeline's deploy stage.
+  Insights with Entra ID ingestion, scale tuning, and site_config; its FastAPI package deploys
+  in the pipeline's deploy stage.
 - [`examples/keyless`](./examples/keyless) - the total-automated-keyless-deployment showcase: no
   keys, no SAS, anywhere.
 - [`examples/offline-package`](./examples/offline-package) - the vendored-wheels pattern for

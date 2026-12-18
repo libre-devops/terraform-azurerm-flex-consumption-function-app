@@ -76,9 +76,9 @@ module "flex_function_app" {
 
   function_apps = {
     # The API: keyless identity-authenticated storage (the secure default), Application Insights
-    # with AAD ingestion (the Monitoring Metrics Publisher grant and auth string are wired
-    # because the module knows the AI scope and owns the identity), scale tuned, and the FastAPI
-    # package below pushed to it.
+    # with Entra ID ingestion (the Monitoring Metrics Publisher grant and auth string are wired
+    # because the module knows the AI scope and owns the identity), and scale tuned. The CI
+    # deploy stage pushes the FastAPI package in app/ to it after apply.
     (local.api_name) = {
       runtime_name     = "python"
       runtime_version  = "3.12"
@@ -108,7 +108,7 @@ module "flex_function_app" {
     # deliberately different runtime.
     (local.wkr_name) = {
       runtime_name     = "node"
-      runtime_version  = "20"
+      runtime_version  = "24"
       service_plan_key = local.plan_name
 
       storage_shared_access_key_enabled = true

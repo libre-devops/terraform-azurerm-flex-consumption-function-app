@@ -30,7 +30,7 @@ output "identity_principal_ids" {
 }
 
 output "possible_outbound_ip_address_lists" {
-  description = "Map of app name to the app's possible outbound IPs: the allow-list for locking the backing storage down after create (see the complete example)."
+  description = "Map of app name to the app's possible outbound IPs, for allow-lists on services the app calls. Not a storage firewall allow-list: flex reaches its own storage from platform ranges, so a storage account denying all but these IPs breaks deploys and the host (lock storage down with VNet integration plus service or private endpoints instead)."
   value       = { for k, a in azurerm_function_app_flex_consumption.this : k => a.possible_outbound_ip_address_list }
 }
 

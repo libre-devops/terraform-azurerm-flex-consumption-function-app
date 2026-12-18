@@ -37,7 +37,7 @@ module "flex_function_app" {
   function_apps = {
     (local.func_name) = {
       runtime_name    = "powershell"
-      runtime_version = "7.4"
+      runtime_version = "7.6"
     }
   }
 }

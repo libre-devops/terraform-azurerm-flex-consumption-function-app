@@ -14,11 +14,13 @@
 
 # Complete example
 
-Every feature of the module, plus the full deploy flow: a shared plan hosting two apps (keyless
+Every feature of the module's infrastructure surface: a shared plan hosting two apps (keyless
 identity auth and the keys-on connection-string opt-out side by side), Application Insights with
-AAD ingestion wired by the module, and a local FastAPI hello world packaged by Terraform and
-pushed with one-deploy, verified live by curling the endpoint until it answers. Run it with
-`just e2e complete`, which applies the stack then always destroys it.
+Entra ID ingestion wired by the module, scale tuning, and site_config. The apply builds only the
+infrastructure: this repo's CI then pushes the FastAPI hello world in `app/` with one-deploy
+(`az functionapp deployment source config-zip`) in a deploy stage of its own and curls the
+endpoint until it answers. Run it with `just e2e complete`, which applies the stack then always
+destroys it.
 
 [![Terraform Registry](https://img.shields.io/badge/registry-libre--devops-7B42BC?logo=terraform&logoColor=white)](https://registry.terraform.io/namespaces/libre-devops)
 
@@ -104,9 +106,9 @@ module "flex_function_app" {
 
   function_apps = {
     # The API: keyless identity-authenticated storage (the secure default), Application Insights
-    # with AAD ingestion (the Monitoring Metrics Publisher grant and auth string are wired
-    # because the module knows the AI scope and owns the identity), scale tuned, and the FastAPI
-    # package below pushed to it.
+    # with Entra ID ingestion (the Monitoring Metrics Publisher grant and auth string are wired
+    # because the module knows the AI scope and owns the identity), and scale tuned. The CI
+    # deploy stage pushes the FastAPI package in app/ to it after apply.
     (local.api_name) = {
       runtime_name     = "python"
       runtime_version  = "3.12"
@@ -136,7 +138,7 @@ module "flex_function_app" {
     # deliberately different runtime.
     (local.wkr_name) = {
       runtime_name     = "node"
-      runtime_version  = "20"
+      runtime_version  = "24"
       service_plan_key = local.plan_name
 
       storage_shared_access_key_enabled = true

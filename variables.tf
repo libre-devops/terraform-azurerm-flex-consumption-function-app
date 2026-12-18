@@ -10,8 +10,13 @@ PLAN: exactly one of service_plan_key (a plan from service_plans), service_plan_
 own), or neither (dedicated FC1 plan created).
 
 STORAGE, three shapes: created (default), bring-your-own account via storage_account_id (the
-module still builds the container and can still grant roles because it has the scope), or the raw
-storage_container_endpoint escape hatch (no grants, caller owns all wiring).
+module still builds the deployment container and can still grant roles because it has the scope;
+set create_storage_container = false when you manage the container yourself, and set the
+module's storage_endpoint_suffix outside Azure public cloud), or the raw
+storage_container_endpoint escape hatch (no container, no grants, caller owns all wiring). The
+created account is named st plus the flattened app key; a key too long for the 24-character limit
+is trimmed in the middle so its trailing instance number survives, and two apps landing on one
+name fail the plan (set storage_account_name to pin a name).
 storage_shared_access_key_enabled defaults FALSE (keyless): deploys, runtime, the host and
 function key APIs, and the portal blades all work with identity auth. When keyless identity auth
 is active the module wires AzureWebJobsStorage__accountName/__credential/__clientId automatically
@@ -28,19 +33,27 @@ live, because system-assigned plus deploy-during-create is a bootstrap deadlock 
 the principal id, the deploy needs the grant). Pass identity to bring your own of any type
 (the module then grants nothing on storage: the identity owner does). Set
 create_user_assigned_identity = false with no identity block for an identity-less app: storage
-auth then derives to StorageAccountConnectionString, which needs keys on.
+auth then derives to StorageAccountConnectionString, which needs keys on (and storage_access_key
+for storage the module does not create); validations enforce both.
 
-DEPLOY: push the package from outside the resource with one-deploy (see the complete example:
-archive_file plus az functionapp deployment source config-zip keyed on the package hash). The
-azurerm zip_deploy_file publish path is broken upstream for flex and stays as a passthrough; an
-ARM-native pull deploy cannot work keyless because one-deploy fetches packageUri anonymously.
+DEPLOY: push the package from outside the resource with one-deploy after apply (this repo's CI
+does it with az functionapp deployment source config-zip in a deploy stage of its own; the
+examples only build the infrastructure). The azurerm zip_deploy_file publish path is broken
+upstream for flex and stays as a passthrough; an ARM-native pull deploy cannot work keyless
+because one-deploy fetches packageUri anonymously. WebDeploy basic auth defaults off
+(webdeploy_publish_basic_authentication_enabled = false; the provider default is on), which the
+one-deploy push does not need.
 
-APP INSIGHTS: pass app_insights_connection_string to wire the connection string (into
-site_config.application_insights_connection_string, where the provider reads it back; an
-APPLICATIONINSIGHTS_CONNECTION_STRING app setting is moved there on every read and shows as a
-change on every plan, so do not set one); with an app_insights_id and a module-created identity
-the AAD ingestion auth string and Monitoring Metrics Publisher grant are wired too. A
-site_config.application_insights_connection_string you set yourself wins.
+APP INSIGHTS: pass app_insights_connection_string and the module puts it in
+site_config.application_insights_connection_string (the provider reads an
+APPLICATIONINSIGHTS_CONNECTION_STRING app setting back into site_config, so as an app setting it
+differed on every plan; one passed in app_settings, in any case, is moved there too and wins,
+then a site_config.application_insights_connection_string you set yourself). For Entra ID
+ingestion set grant_app_insights_metrics_publisher = true with app_insights_id: the module grants
+Monitoring Metrics Publisher to its identity and sets the APPLICATIONINSIGHTS_AUTHENTICATION_STRING
+setting. If that role is granted outside the module, set app_insights_metrics_publisher_granted =
+true instead. Without either, the auth string is not set, because ingestion without the role is
+refused with 403.
 DESC
 
   type = map(object({
@@ -56,6 +69,7 @@ DESC
     storage_account_id                        = optional(string)
     storage_container_endpoint                = optional(string)
     storage_container_name                    = optional(string, "app-packages")
+    create_storage_container                  = optional(bool, true)
     storage_shared_access_key_enabled         = optional(bool, false)
     storage_infrastructure_encryption_enabled = optional(bool, true)
     storage_authentication_type               = optional(string)
@@ -80,9 +94,11 @@ DESC
     # Observability. The grant flag exists because the AI id is usually a same-plan module output
     # (unknown until apply), and for_each keys must stay plan-known: set it alongside
     # app_insights_id to grant Monitoring Metrics Publisher to the module-created identity.
-    app_insights_connection_string       = optional(string)
-    app_insights_id                      = optional(string)
-    grant_app_insights_metrics_publisher = optional(bool, false)
+    # app_insights_metrics_publisher_granted says that grant was made outside the module.
+    app_insights_connection_string         = optional(string)
+    app_insights_id                        = optional(string)
+    grant_app_insights_metrics_publisher   = optional(bool, false)
+    app_insights_metrics_publisher_granted = optional(bool, false)
 
     # Scale and runtime.
     maximum_instance_count = optional(number)
@@ -100,14 +116,14 @@ DESC
     client_certificate_enabled                     = optional(bool)
     client_certificate_mode                        = optional(string)
     client_certificate_exclusion_paths             = optional(string)
-    webdeploy_publish_basic_authentication_enabled = optional(bool)
+    webdeploy_publish_basic_authentication_enabled = optional(bool, false)
     enabled                                        = optional(bool, true)
 
     # Deployment. zip_deploy_file is broken upstream for flex (its publish poll 404s); the
-    # supported pattern is pushing the package with one-deploy from OUTSIDE the resource (see the
-    # complete example: archive_file + az functionapp deployment source config-zip keyed on the
-    # package hash). An ARM-native pull deploy is impossible keyless: one-deploy fetches
-    # packageUri anonymously (verified live), and keyless accounts cannot mint SAS.
+    # supported pattern is pushing the package with one-deploy from OUTSIDE the resource after
+    # apply (this repo's CI runs az functionapp deployment source config-zip in its deploy
+    # stage). An ARM-native pull deploy is impossible keyless: one-deploy fetches packageUri
+    # anonymously (verified live), and keyless accounts cannot mint SAS.
     zip_deploy_file = optional(string)
 
     # Settings.
@@ -370,23 +386,30 @@ DESC
     error_message = "storage_authentication_type must be StorageAccountConnectionString, SystemAssignedIdentity, or UserAssignedIdentity (or omitted to derive from the identity setup)."
   }
 
+  # Connection string auth is either set (storage_authentication_type) or derived, when the app
+  # has no identity at all; both forms need a key the module can hand the app.
   validation {
     condition = alltrue([
       for a in values(var.function_apps) :
-      a.storage_authentication_type != "StorageAccountConnectionString" ? true : (a.storage_shared_access_key_enabled || !a.create_storage_account)
+      !(a.storage_authentication_type == "StorageAccountConnectionString" || (a.storage_authentication_type == null && !a.create_user_assigned_identity && a.identity == null)) ||
+      !a.create_storage_account || a.storage_shared_access_key_enabled
     ])
-    error_message = "StorageAccountConnectionString auth needs access keys: set storage_shared_access_key_enabled = true on created storage (keyless and connection strings cannot coexist)."
+    error_message = "StorageAccountConnectionString auth (set, or derived because the app has no identity) needs access keys: set storage_shared_access_key_enabled = true on created storage, or give the app an identity (keyless and connection strings cannot coexist)."
   }
 
   validation {
     condition = alltrue([
       for a in values(var.function_apps) :
-      a.storage_authentication_type != "StorageAccountConnectionString" || !a.create_storage_account ? (a.storage_authentication_type == "StorageAccountConnectionString" && !a.create_storage_account ? a.storage_access_key != null : true) : true
+      !(a.storage_authentication_type == "StorageAccountConnectionString" || (a.storage_authentication_type == null && !a.create_user_assigned_identity && a.identity == null)) ||
+      a.create_storage_account || a.storage_access_key != null
     ])
-    error_message = "StorageAccountConnectionString auth on bring-your-own storage needs storage_access_key."
+    error_message = "StorageAccountConnectionString auth (set, or derived because the app has no identity) on storage the module does not create needs storage_access_key: the module cannot read a key from an account it does not manage. Pass the key, or give the app an identity."
   }
 
-
+  validation {
+    condition     = alltrue([for a in values(var.function_apps) : a.create_storage_container || a.storage_account_id != null || a.storage_container_endpoint != null])
+    error_message = "create_storage_container = false is for bring-your-own storage (storage_account_id): a created account always gets its deployment container."
+  }
 
   validation {
     condition     = alltrue([for a in values(var.function_apps) : a.client_certificate_mode == null ? true : contains(["Required", "Optional", "OptionalInteractiveUser"], a.client_certificate_mode)])
@@ -407,8 +430,13 @@ DESC
   }
 
   validation {
-    condition     = alltrue([for a in values(var.function_apps) : !a.grant_app_insights_metrics_publisher || a.create_user_assigned_identity])
-    error_message = "grant_app_insights_metrics_publisher needs the module-created identity (create_user_assigned_identity = true); with your own identity, grant Monitoring Metrics Publisher yourself."
+    condition     = alltrue([for a in values(var.function_apps) : !(a.grant_app_insights_metrics_publisher || a.app_insights_metrics_publisher_granted) || a.create_user_assigned_identity])
+    error_message = "grant_app_insights_metrics_publisher and app_insights_metrics_publisher_granted need the module-created identity (create_user_assigned_identity = true); with your own identity, grant Monitoring Metrics Publisher and set APPLICATIONINSIGHTS_AUTHENTICATION_STRING in app_settings yourself."
+  }
+
+  validation {
+    condition     = alltrue([for a in values(var.function_apps) : !a.grant_app_insights_metrics_publisher || a.app_insights_id != null])
+    error_message = "grant_app_insights_metrics_publisher = true needs app_insights_id: the Monitoring Metrics Publisher grant is scoped to that Application Insights resource."
   }
 }
 
@@ -447,6 +475,18 @@ DESC
     tags                       = optional(map(string))
   }))
   default = {}
+}
+
+variable "storage_endpoint_suffix" {
+  description = "Storage endpoint suffix used to compose the deployment container URL of a bring-your-own account (storage_account_id): core.windows.net in Azure public cloud; set core.usgovcloudapi.net or core.chinacloudapi.cn in those clouds. Created accounts use their own primary blob endpoint, and storage_container_endpoint overrides the URL outright."
+  type        = string
+  default     = "core.windows.net"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z0-9.-]+$", var.storage_endpoint_suffix)) && !startswith(var.storage_endpoint_suffix, ".")
+    error_message = "storage_endpoint_suffix must be a bare DNS suffix such as core.windows.net (no scheme, no leading dot)."
+  }
 }
 
 variable "tags" {

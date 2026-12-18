@@ -88,6 +88,16 @@ run "fast_to_get_going" {
     condition     = azurerm_function_app_flex_consumption.this["func-app-ldo-uks-tst-01"].identity[0].type == "SystemAssigned, UserAssigned"
     error_message = "The identity block should carry both kinds with the module UAI."
   }
+
+  assert {
+    condition     = azurerm_function_app_flex_consumption.this["func-app-ldo-uks-tst-01"].webdeploy_publish_basic_authentication_enabled == false
+    error_message = "WebDeploy basic auth should default off (the provider default is on)."
+  }
+
+  assert {
+    condition     = azurerm_storage_account.this["func-app-ldo-uks-tst-01"].name == "stfuncappldoukstst01"
+    error_message = "A derived storage account name that fits 24 characters should be used as it is."
+  }
 }
 
 # Plans as a map: two apps share one plan; a third brings its own plan id.
@@ -110,12 +120,12 @@ run "plan_shapes" {
       }
       "func-b-ldo-uks-tst-01" = {
         runtime_name     = "node"
-        runtime_version  = "20"
+        runtime_version  = "24"
         service_plan_key = "asp-shared-ldo-uks-tst-01"
       }
       "func-c-ldo-uks-tst-01" = {
         runtime_name    = "dotnet-isolated"
-        runtime_version = "9.0"
+        runtime_version = "10.0"
         service_plan_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-ldo-uks-tst-001/providers/Microsoft.Web/serverFarms/asp-byo"
       }
     }
@@ -137,7 +147,8 @@ run "plan_shapes" {
   }
 }
 
-# Bring-your-own storage by id: no account created, the endpoint is constructed, grants still land.
+# Bring-your-own storage by id: no account created, the deployment container is created in the
+# brought account, the endpoint is constructed, grants still land.
 run "byo_storage_by_id" {
   command = apply
 
@@ -166,6 +177,71 @@ run "byo_storage_by_id" {
     condition     = length([for k, v in azurerm_role_assignment.storage : k if startswith(k, "func-byo-ldo-uks-tst-01|")]) == 4
     error_message = "Grants should still land on BYO storage (the module has the scope)."
   }
+
+  assert {
+    condition = (
+      azurerm_storage_container.this["func-byo-ldo-uks-tst-01"].name == "app-packages" &&
+      azurerm_storage_container.this["func-byo-ldo-uks-tst-01"].storage_account_id == "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-ldo-uks-tst-001/providers/Microsoft.Storage/storageAccounts/stbyoldoukstst01"
+    )
+    error_message = "The deployment container should be created in the brought account."
+  }
+}
+
+# Bring-your-own storage whose container the caller manages, in a sovereign cloud: no container
+# is created and the endpoint uses the configured suffix.
+run "byo_storage_own_container_and_suffix" {
+  command = apply
+
+  variables {
+    storage_endpoint_suffix = "core.usgovcloudapi.net"
+    function_apps = {
+      "func-byo-ldo-uks-tst-01" = {
+        runtime_name             = "python"
+        runtime_version          = "3.12"
+        create_storage_account   = false
+        create_storage_container = false
+        storage_container_name   = "packages"
+        storage_account_id       = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-ldo-uks-tst-001/providers/Microsoft.Storage/storageAccounts/stbyoldoukstst01"
+      }
+    }
+  }
+
+  assert {
+    condition     = length(azurerm_storage_container.this) == 0
+    error_message = "No container should be created when the caller opts out."
+  }
+
+  assert {
+    condition     = azurerm_function_app_flex_consumption.this["func-byo-ldo-uks-tst-01"].storage_container_endpoint == "https://stbyoldoukstst01.blob.core.usgovcloudapi.net/packages"
+    error_message = "The endpoint should use storage_endpoint_suffix and the caller's container name."
+  }
+}
+
+run "rejects_container_opt_out_on_created_storage" {
+  command = plan
+
+  variables {
+    function_apps = {
+      bad = {
+        runtime_name             = "python"
+        runtime_version          = "3.12"
+        create_storage_container = false
+      }
+    }
+  }
+
+  expect_failures = [var.function_apps]
+}
+
+run "rejects_bad_storage_endpoint_suffix" {
+  command = plan
+
+  variables {
+    storage_endpoint_suffix = "https://blob.core.windows.net"
+    function_apps           = {}
+  }
+
+  expect_failures = [var.storage_endpoint_suffix]
 }
 
 # The raw endpoint escape hatch: nothing created, nothing granted, no host settings wired.
@@ -321,6 +397,182 @@ run "app_insights_wiring" {
     condition     = length(azurerm_role_assignment.app_insights) == 1
     error_message = "Monitoring Metrics Publisher should be granted on the App Insights scope."
   }
+}
+
+# Without the Monitoring Metrics Publisher grant, Entra ID ingestion is refused with 403, so the
+# auth string must not be set: the connection string alone keeps telemetry flowing.
+run "app_insights_auth_string_needs_the_grant" {
+  command = apply
+
+  variables {
+    function_apps = {
+      "func-ai-ldo-uks-tst-01" = {
+        runtime_name                   = "python"
+        runtime_version                = "3.12"
+        app_insights_connection_string = "InstrumentationKey=00000000-0000-0000-0000-000000000000"
+      }
+    }
+  }
+
+  assert {
+    condition     = !contains(keys(azurerm_function_app_flex_consumption.this["func-ai-ldo-uks-tst-01"].app_settings), "APPLICATIONINSIGHTS_AUTHENTICATION_STRING")
+    error_message = "The auth string should not be set when the role is not granted."
+  }
+
+  assert {
+    condition     = azurerm_function_app_flex_consumption.this["func-ai-ldo-uks-tst-01"].site_config[0].application_insights_connection_string == "InstrumentationKey=00000000-0000-0000-0000-000000000000"
+    error_message = "The connection string should still be wired."
+  }
+
+  assert {
+    condition     = length(azurerm_role_assignment.app_insights) == 0
+    error_message = "No grant should be made without the flag."
+  }
+}
+
+# A grant made outside the module: the caller says so, the module sets the auth string and grants
+# nothing itself.
+run "app_insights_auth_string_with_an_outside_grant" {
+  command = apply
+
+  variables {
+    function_apps = {
+      "func-ai-ldo-uks-tst-01" = {
+        runtime_name                           = "python"
+        runtime_version                        = "3.12"
+        app_insights_connection_string         = "InstrumentationKey=00000000-0000-0000-0000-000000000000"
+        app_insights_metrics_publisher_granted = true
+      }
+    }
+  }
+
+  assert {
+    condition     = azurerm_function_app_flex_consumption.this["func-ai-ldo-uks-tst-01"].app_settings["APPLICATIONINSIGHTS_AUTHENTICATION_STRING"] == "ClientId=00000000-0000-0000-0000-00000000bbbb;Authorization=AAD"
+    error_message = "The auth string should be set when the caller says the role is granted."
+  }
+
+  assert {
+    condition     = length(azurerm_role_assignment.app_insights) == 0
+    error_message = "The module should not grant the role itself."
+  }
+}
+
+# A connection string passed as an app setting, in any case, moves to site_config: left in
+# app_settings the provider would read it back into site_config and differ on every plan.
+run "app_insights_app_setting_moves_to_site_config" {
+  command = apply
+
+  variables {
+    function_apps = {
+      "func-ai-ldo-uks-tst-01" = {
+        runtime_name                   = "python"
+        runtime_version                = "3.12"
+        app_insights_connection_string = "InstrumentationKey=00000000-0000-0000-0000-000000000000"
+        app_settings                   = { applicationinsights_connection_string = "InstrumentationKey=11111111-1111-1111-1111-111111111111" }
+      }
+    }
+  }
+
+  assert {
+    condition = (
+      azurerm_function_app_flex_consumption.this["func-ai-ldo-uks-tst-01"].site_config[0].application_insights_connection_string == "InstrumentationKey=11111111-1111-1111-1111-111111111111" &&
+      length([for s in keys(azurerm_function_app_flex_consumption.this["func-ai-ldo-uks-tst-01"].app_settings) : s if lower(s) == "applicationinsights_connection_string"]) == 0
+    )
+    error_message = "A caller's connection string app setting should win and land in site_config, not app_settings."
+  }
+}
+
+run "rejects_metrics_publisher_grant_without_app_insights_id" {
+  command = plan
+
+  variables {
+    function_apps = {
+      bad = {
+        runtime_name                         = "python"
+        runtime_version                      = "3.12"
+        app_insights_connection_string       = "InstrumentationKey=00000000-0000-0000-0000-000000000000"
+        grant_app_insights_metrics_publisher = true
+      }
+    }
+  }
+
+  expect_failures = [var.function_apps]
+}
+
+# Over-long keys are trimmed in the middle so the trailing instance number survives: -001 and
+# -002 apps must not derive one storage account name.
+run "storage_names_keep_the_instance_number" {
+  command = plan
+
+  variables {
+    function_apps = {
+      "func-orders-api-ldo-uks-prd-001" = { runtime_name = "python", runtime_version = "3.12" }
+      "func-orders-api-ldo-uks-prd-002" = { runtime_name = "python", runtime_version = "3.12" }
+    }
+  }
+
+  assert {
+    condition = (
+      azurerm_storage_account.this["func-orders-api-ldo-uks-prd-001"].name == "stfuncordersapildouks001" &&
+      azurerm_storage_account.this["func-orders-api-ldo-uks-prd-002"].name == "stfuncordersapildouks002"
+    )
+    error_message = "Trimmed names should keep the trailing instance number and stay within 24 characters."
+  }
+}
+
+run "rejects_duplicate_storage_names" {
+  command = plan
+
+  variables {
+    function_apps = {
+      "func-orders-api-ldo-uks-prd-001" = { runtime_name = "python", runtime_version = "3.12" }
+      "func-other-ldo-uks-tst-01" = {
+        runtime_name         = "python"
+        runtime_version      = "3.12"
+        storage_account_name = "stfuncordersapildouks001"
+      }
+    }
+  }
+
+  expect_failures = [azurerm_storage_account.this]
+}
+
+# No identity at all derives connection string auth: on storage the module does not create, that
+# needs storage_access_key (it used to fail inside coalesce).
+run "rejects_no_identity_byo_storage_without_key" {
+  command = plan
+
+  variables {
+    function_apps = {
+      bad = {
+        runtime_name                  = "python"
+        runtime_version               = "3.12"
+        create_user_assigned_identity = false
+        create_storage_account        = false
+        storage_account_id            = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-x/providers/Microsoft.Storage/storageAccounts/stx"
+      }
+    }
+  }
+
+  expect_failures = [var.function_apps]
+}
+
+# No identity at all on keyless created storage derives connection string auth, which a keyless
+# account cannot serve.
+run "rejects_no_identity_keyless_storage" {
+  command = plan
+
+  variables {
+    function_apps = {
+      bad = {
+        runtime_name                  = "python"
+        runtime_version               = "3.12"
+        create_user_assigned_identity = false
+      }
+    }
+  }
+
+  expect_failures = [var.function_apps]
 }
 
 # zip_deploy_file trips the broken-upstream steer.

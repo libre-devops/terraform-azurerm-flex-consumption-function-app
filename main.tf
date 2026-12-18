@@ -7,10 +7,27 @@ locals {
   # Storage shape per app.
   storage_create_apps = { for k, a in var.function_apps : k => a if a.create_storage_account }
 
-  # A storage account name must be 3-24 lower alphanumerics and globally unique; the derived
-  # default flattens the app key. Callers override storage_account_name when it collides.
+  # A storage account name must be 3-24 lower alphanumerics and globally unique: st<flattened app
+  # key>. A name that fits the 24-character limit is used as it is. A longer one is trimmed in the
+  # middle, keeping the trailing instance number (up to 8 digits), so -001 and -002 apps do not
+  # derive the same name. storage_account_name pins any name you like.
+  storage_name_bases = { for k, a in local.storage_create_apps : k => "st${replace(replace(lower(k), "-", ""), "_", "")}" }
+
   storage_account_names = {
-    for k, a in local.storage_create_apps : k => coalesce(a.storage_account_name, substr(replace(replace(lower("st${k}"), "-", ""), "_", ""), 0, 24))
+    for k, a in local.storage_create_apps : k => coalesce(
+      a.storage_account_name,
+      length(local.storage_name_bases[k]) <= 24 ? local.storage_name_bases[k] : join("", [
+        substr(local.storage_name_bases[k], 0, 24 - length(regex("[0-9]{0,8}$", local.storage_name_bases[k]))),
+        regex("[0-9]{0,8}$", local.storage_name_bases[k]),
+      ]),
+    )
+  }
+
+  # The deployment container is created in the module's own account always, and in a brought
+  # account (by storage_account_id) unless the caller opts out with create_storage_container.
+  storage_container_apps = {
+    for k, a in var.function_apps : k => a
+    if a.create_storage_account || (a.storage_account_id != null && a.create_storage_container)
   }
 
   # The identity the app runs and authenticates to storage with: module-created UAI by default
@@ -46,12 +63,19 @@ locals {
     )
   }
 
-  # The deployment container endpoint per storage shape.
+  # The deployment container endpoint per storage shape. A brought account's endpoint is composed
+  # from its name and var.storage_endpoint_suffix (core.windows.net in Azure public cloud), and
+  # names the module's container resource when the module creates it, so the app waits for it.
   storage_container_endpoints = {
     for k, a in var.function_apps : k => (
       a.storage_container_endpoint != null ? a.storage_container_endpoint :
       a.create_storage_account ? "${azurerm_storage_account.this[k].primary_blob_endpoint}${azurerm_storage_container.this[k].name}" :
-      "https://${provider::azurerm::parse_resource_id(a.storage_account_id).resource_name}.blob.core.windows.net/${a.storage_container_name}"
+      format(
+        "https://%s.blob.%s/%s",
+        provider::azurerm::parse_resource_id(a.storage_account_id).resource_name,
+        var.storage_endpoint_suffix,
+        contains(keys(local.storage_container_apps), k) ? azurerm_storage_container.this[k].name : a.storage_container_name,
+      )
     )
   }
 
@@ -96,14 +120,26 @@ locals {
     )
   }
 
-  # The connection string itself goes in site_config (below), not here: the provider reads an
-  # APPLICATIONINSIGHTS_CONNECTION_STRING app setting back into site_config, so as an app setting
-  # it differed on every plan.
+  # The App Insights connection string goes in site_config, never in app_settings: the provider
+  # reads an APPLICATIONINSIGHTS_CONNECTION_STRING app setting back into site_config, so as an app
+  # setting it differed on every plan. A caller's app setting of that name (in any case) is lifted
+  # out of app_settings into site_config for the same reason, and wins as app settings do; then
+  # site_config.application_insights_connection_string; then app_insights_connection_string.
+  app_insights_connection_strings = {
+    for k, a in var.function_apps : k => try(coalesce(concat(
+      [for s, v in a.app_settings : v if lower(s) == "applicationinsights_connection_string"],
+      [a.site_config.application_insights_connection_string, a.app_insights_connection_string],
+    )...), null)
+  }
+
+  # Entra ID ingestion needs Monitoring Metrics Publisher on the App Insights resource, or every
+  # upload is refused with 403. The auth string is only set when the module makes that grant, or
+  # when the caller says they made it (app_insights_metrics_publisher_granted).
   app_insights_settings = {
-    for k, a in var.function_apps : k => merge(
-      a.app_insights_connection_string != null && a.create_user_assigned_identity ? {
+    for k, a in var.function_apps : k => (
+      local.app_insights_connection_strings[k] != null && a.create_user_assigned_identity && (a.grant_app_insights_metrics_publisher || a.app_insights_metrics_publisher_granted) ? {
         APPLICATIONINSIGHTS_AUTHENTICATION_STRING = "ClientId=${azurerm_user_assigned_identity.this[k].client_id};Authorization=AAD"
-      } : {},
+      } : {}
     )
   }
 
@@ -111,9 +147,11 @@ locals {
   # names without regard to case: with both, which one Azure got would be down to map order.
   effective_app_settings = {
     for k, a in var.function_apps : k => merge(
-      { for s, v in local.host_storage_settings[k] : s => v if v != null && !contains([for c in keys(a.app_settings) : lower(c)], lower(s)) },
-      local.app_insights_settings[k],
-      a.app_settings,
+      {
+        for s, v in merge(local.host_storage_settings[k], local.app_insights_settings[k]) : s => v
+        if v != null && !contains([for c in keys(a.app_settings) : lower(c)], lower(s))
+      },
+      { for s, v in a.app_settings : s => v if lower(s) != "applicationinsights_connection_string" },
     )
   }
 
@@ -191,13 +229,24 @@ resource "azurerm_storage_account" "this" {
       virtual_network_subnet_ids = network_rules.value.virtual_network_subnet_ids
     }
   }
+
+  lifecycle {
+    # Storage account names are global, so two apps in one call must not land on the same one.
+    precondition {
+      condition     = length([for k, n in local.storage_account_names : k if n == local.storage_account_names[each.key]]) == 1
+      error_message = "The storage account name ${local.storage_account_names[each.key]} would be used by more than one app (${join(", ", [for k, n in local.storage_account_names : k if n == local.storage_account_names[each.key]])}): set storage_account_name on all but one of them."
+    }
+  }
 }
 
+# The deployment container, through the management plane (storage_account_id), so it works on a
+# keyless account. In a brought account the deploying principal needs rights to create it, or the
+# caller sets create_storage_container = false and brings the container too.
 resource "azurerm_storage_container" "this" {
-  for_each = local.storage_create_apps
+  for_each = local.storage_container_apps
 
   name                  = each.value.storage_container_name
-  storage_account_id    = azurerm_storage_account.this[each.key].id
+  storage_account_id    = each.value.create_storage_account ? azurerm_storage_account.this[each.key].id : each.value.storage_account_id
   container_access_type = "private"
 }
 
@@ -211,7 +260,8 @@ resource "azurerm_role_assignment" "storage" {
   principal_id         = azurerm_user_assigned_identity.this[each.value.app].principal_id
 }
 
-# AAD ingestion for Application Insights when the module owns the identity and knows the AI scope.
+# Entra ID ingestion for Application Insights when the module owns the identity and knows the AI
+# scope (a validation makes app_insights_id required with the flag).
 resource "azurerm_role_assignment" "app_insights" {
   # Gated on the plan-known flag, never on the id itself: the id is usually a same-plan module
   # output, and unknown values in for_each keys fail the plan.
@@ -305,7 +355,7 @@ resource "azurerm_function_app_flex_consumption" "this" {
     api_definition_url                            = each.value.site_config.api_definition_url
     api_management_api_id                         = each.value.site_config.api_management_api_id
     app_command_line                              = each.value.site_config.app_command_line
-    application_insights_connection_string        = each.value.site_config.application_insights_connection_string != null ? each.value.site_config.application_insights_connection_string : each.value.app_insights_connection_string
+    application_insights_connection_string        = local.app_insights_connection_strings[each.key]
     application_insights_key                      = each.value.site_config.application_insights_key
     container_registry_managed_identity_client_id = each.value.site_config.container_registry_managed_identity_client_id
     container_registry_use_managed_identity       = each.value.site_config.container_registry_use_managed_identity
