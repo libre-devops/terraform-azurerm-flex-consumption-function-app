@@ -27,14 +27,21 @@ AZUREWEBJOBSSTORAGE, since the provider moves an exact AzureWebJobsStorage out o
 every read and so showed it as a change on every plan. A setting of your own with the same name
 in any case replaces the module's. Set wire_host_storage_settings = false to opt out of all of it.
 
-IDENTITY: the module creates a user-assigned identity per app by default
-(create_user_assigned_identity), attached as "SystemAssigned, UserAssigned" so both kinds are
-live, because system-assigned plus deploy-during-create is a bootstrap deadlock (the grant needs
-the principal id, the deploy needs the grant). Pass identity to bring your own of any type
-(the module then grants nothing on storage: the identity owner does). Set
-create_user_assigned_identity = false with no identity block for an identity-less app: storage
-auth then derives to StorageAccountConnectionString, which needs keys on (and storage_access_key
-for storage the module does not create); validations enforce both.
+IDENTITY: identity is the app's own identity: unset means SystemAssigned, { type = "None" } means
+none, and UserAssigned or "SystemAssigned, UserAssigned" take identity_ids. The module also
+creates a user-assigned identity per app by default (create_user_assigned_identity), adds it to
+the app's identities and authenticates storage with it, because system-assigned plus
+deploy-during-create is a bootstrap deadlock (the grant needs the principal id, the deploy needs
+the grant); an app on the defaults has "SystemAssigned, UserAssigned". Storage auth, unless
+storage_authentication_type sets it, derives from the identities you ask for, not from the
+system-assigned default: the module-created identity or identity_ids give UserAssignedIdentity,
+an identity type with SystemAssigned gives SystemAssignedIdentity (the module grants nothing for
+a caller's identity: its owner does), and create_user_assigned_identity = false with identity
+unset or None gives StorageAccountConnectionString, which needs keys on (and storage_access_key
+for storage the module does not create); validations enforce both. An identity-less app sets
+identity = { type = "None" } and create_user_assigned_identity = false. The created storage
+account has a system-assigned identity of its own unless storage_account_identity says otherwise
+({ type = "None" } for none).
 
 DEPLOY: push the package from outside the resource with one-deploy after apply (this repo's CI
 does it with az functionapp deployment source config-zip in a deploy stage of its own; the
@@ -84,8 +91,17 @@ DESC
     }))
     wire_host_storage_settings = optional(bool, true)
 
+    # The created storage account's own identity. Unset means SystemAssigned; type "None" means no
+    # identity.
+    storage_account_identity = optional(object({
+      type         = string
+      identity_ids = optional(list(string))
+    }))
+
     # Identity.
     create_user_assigned_identity = optional(bool, true)
+    # The app's own identity. Unset means SystemAssigned; type "None" means none. The module-created
+    # user-assigned identity (create_user_assigned_identity) is added on top.
     identity = optional(object({
       type         = string
       identity_ids = optional(list(string))
@@ -386,24 +402,25 @@ DESC
     error_message = "storage_authentication_type must be StorageAccountConnectionString, SystemAssignedIdentity, or UserAssignedIdentity (or omitted to derive from the identity setup)."
   }
 
-  # Connection string auth is either set (storage_authentication_type) or derived, when the app
-  # has no identity at all; both forms need a key the module can hand the app.
+  # Connection string auth is either set (storage_authentication_type) or derived, when there is
+  # neither the module-created identity nor an identity the caller set; both forms need a key the
+  # module can hand the app.
   validation {
     condition = alltrue([
       for a in values(var.function_apps) :
-      !(a.storage_authentication_type == "StorageAccountConnectionString" || (a.storage_authentication_type == null && !a.create_user_assigned_identity && a.identity == null)) ||
+      !(a.storage_authentication_type == "StorageAccountConnectionString" || (a.storage_authentication_type == null && !a.create_user_assigned_identity && try(a.identity.identity_ids, null) == null && !strcontains(try(a.identity.type, "None"), "SystemAssigned"))) ||
       !a.create_storage_account || a.storage_shared_access_key_enabled
     ])
-    error_message = "StorageAccountConnectionString auth (set, or derived because the app has no identity) needs access keys: set storage_shared_access_key_enabled = true on created storage, or give the app an identity (keyless and connection strings cannot coexist)."
+    error_message = "StorageAccountConnectionString auth (set, or derived because create_user_assigned_identity = false and identity is unset or None) needs access keys: set storage_shared_access_key_enabled = true on created storage, or set an identity for storage auth (keyless and connection strings cannot coexist)."
   }
 
   validation {
     condition = alltrue([
       for a in values(var.function_apps) :
-      !(a.storage_authentication_type == "StorageAccountConnectionString" || (a.storage_authentication_type == null && !a.create_user_assigned_identity && a.identity == null)) ||
+      !(a.storage_authentication_type == "StorageAccountConnectionString" || (a.storage_authentication_type == null && !a.create_user_assigned_identity && try(a.identity.identity_ids, null) == null && !strcontains(try(a.identity.type, "None"), "SystemAssigned"))) ||
       a.create_storage_account || a.storage_access_key != null
     ])
-    error_message = "StorageAccountConnectionString auth (set, or derived because the app has no identity) on storage the module does not create needs storage_access_key: the module cannot read a key from an account it does not manage. Pass the key, or give the app an identity."
+    error_message = "StorageAccountConnectionString auth (set, or derived because create_user_assigned_identity = false and identity is unset or None) on storage the module does not create needs storage_access_key: the module cannot read a key from an account it does not manage. Pass the key, or set an identity for storage auth."
   }
 
   validation {
@@ -425,8 +442,44 @@ DESC
   }
 
   validation {
-    condition     = alltrue([for a in values(var.function_apps) : a.identity == null || !a.create_user_assigned_identity])
-    error_message = "Set create_user_assigned_identity = false when bringing your own identity block."
+    condition = alltrue([
+      for a in values(var.function_apps) :
+      a.identity == null || contains(["None", "SystemAssigned", "UserAssigned", "SystemAssigned, UserAssigned"], try(a.identity.type, ""))
+    ])
+    error_message = "identity.type must be None, SystemAssigned, UserAssigned or \"SystemAssigned, UserAssigned\" (leave identity unset for SystemAssigned)."
+  }
+
+  validation {
+    condition = alltrue([
+      for a in values(var.function_apps) : a.identity == null ? true : (
+        strcontains(try(a.identity.type, ""), "UserAssigned") ? length(coalesce(try(a.identity.identity_ids, null), [])) > 0 : length(coalesce(try(a.identity.identity_ids, null), [])) == 0
+      )
+    ])
+    error_message = "identity_ids is required for a UserAssigned identity type and not allowed for None or SystemAssigned."
+  }
+
+  validation {
+    condition = alltrue([
+      for a in values(var.function_apps) :
+      a.storage_account_identity == null || contains(["None", "SystemAssigned", "UserAssigned", "SystemAssigned, UserAssigned"], try(a.storage_account_identity.type, ""))
+    ])
+    error_message = "storage_account_identity.type must be None, SystemAssigned, UserAssigned or \"SystemAssigned, UserAssigned\" (leave storage_account_identity unset for SystemAssigned)."
+  }
+
+  validation {
+    condition = alltrue([
+      for a in values(var.function_apps) : a.storage_account_identity == null ? true : (
+        strcontains(try(a.storage_account_identity.type, ""), "UserAssigned") ? length(coalesce(try(a.storage_account_identity.identity_ids, null), [])) > 0 : length(coalesce(try(a.storage_account_identity.identity_ids, null), [])) == 0
+      )
+    ])
+    error_message = "storage_account_identity.identity_ids is required for a UserAssigned identity type and not allowed for None or SystemAssigned."
+  }
+
+  # Only the module-created account takes an identity from here: storage you bring keeps whatever
+  # identity you gave it, so a setting for it would otherwise do nothing without a word.
+  validation {
+    condition     = alltrue([for a in values(var.function_apps) : a.storage_account_identity == null || a.create_storage_account])
+    error_message = "storage_account_identity sets the identity of the module-created storage account: it needs create_storage_account = true. Give storage you bring its identity where you create it."
   }
 
   validation {

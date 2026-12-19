@@ -14,8 +14,8 @@
 
 # Terraform Azure Flex Consumption Function App
 
-Azure Functions Flex Consumption done properly: keyless identity auth wired end to end, plans and
-storage that flex with you, and a deploy story that actually works.
+Azure Functions Flex Consumption apps with keyless storage, managed identities, and secure
+defaults, with identity-based storage auth wired end to end.
 
 [![CI](https://github.com/libre-devops/terraform-azurerm-flex-consumption-function-app/actions/workflows/ci.yml/badge.svg)](https://github.com/libre-devops/terraform-azurerm-flex-consumption-function-app/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/libre-devops/terraform-azurerm-flex-consumption-function-app?sort=semver&label=release)](https://github.com/libre-devops/terraform-azurerm-flex-consumption-function-app/releases/latest)
@@ -26,14 +26,13 @@ storage that flex with you, and a deploy story that actually works.
 
 ## Overview
 
-Flex consumption is a massive resource with sharp edges, and this module took the live bruises so
-you do not have to. Fast to get going: an entry with nothing but a runtime gets a dedicated FC1
-plan, keyless storage with a deployment container, a user-assigned identity granted the full
-documented role set BEFORE the app exists (system-assigned plus deploy-during-create is a
-bootstrap deadlock), and the identity host storage settings wired automatically. Flexible when it
-matters: every one of those defaults has an explicit override.
+An entry with nothing but a runtime gets a dedicated FC1 plan, keyless storage with a deployment
+container, a user-assigned identity granted the full documented role set BEFORE the app exists
+(system-assigned plus deploy-during-create is a bootstrap deadlock), system-assigned identities on
+the app and on the storage account, and the identity host storage settings wired automatically.
+Every one of those defaults has an explicit override.
 
-- **Keyless by default, correctly.** `shared_access_key_enabled = false` with the complete
+- **Keyless by default.** `shared_access_key_enabled = false` with the complete
   documented recipe: Storage Blob Data Owner (the host's secrets store) plus Blob, Queue, and
   Table Contributor for the identity, and `AzureWebJobsStorage__accountName` /
   `__credential = managedidentity` / `__clientId` app settings. The module also pins the bare
@@ -42,14 +41,14 @@ matters: every one of those defaults has an explicit override.
   ([#29149](https://github.com/hashicorp/terraform-provider-azurerm/issues/29149)); with shared
   keys disabled that poisoned setting breaks the host's secret manager, so every host and
   function key API, and every portal blade built on them (the Functions list, Test/Run, App
-  keys), returns InternalServerError. With the poison neutralized the host stores its secrets
-  through the identity, the key APIs serve, and the portal works, all verified live on a keyless
-  app. The pinned setting is spelt `AZUREWEBJOBSSTORAGE`: the provider matches it to the one it
+  keys), returns InternalServerError. With the setting pinned the host stores its secrets through
+  the identity, and the key APIs and the portal work. The pinned setting is spelt `AZUREWEBJOBSSTORAGE`: the provider matches it to the one it
   injects without regard to case, but moves an exact `AzureWebJobsStorage` out of `app_settings`
   on every read, which showed the empty value as a change on every plan. A setting of your own
-  with the same name in any case replaces the module's. (The `az` CLI still prints a harmless `Failed to fetch host key` warning during deploys;
-  judge deploys by the endpoint answering, not the CLI's exit chatter.)
-- **Plans as a map, not a straitjacket.** Multiple apps can share a plan, `sku_name` is not
+  with the same name in any case replaces the module's. The `az` CLI prints a
+  `Failed to fetch host key` warning during deploys; it does not mean the deploy failed, so check
+  the endpoint instead.
+- **Plans as a map.** Multiple apps can share a plan, `sku_name` is not
   welded to FC1, and `app_service_environment_id` is there for ASE placement. Apps that reference
   no plan get a dedicated FC1 plan automatically.
 - **Storage in three shapes.** Created (default, secure defaults throughout), bring-your-own
@@ -60,15 +59,25 @@ matters: every one of those defaults has an explicit override.
   account is `st` plus the flattened app key; a key too long for the 24-character limit is
   trimmed in the middle so its trailing instance number survives (`-001` and `-002` apps get
   different accounts), and two apps landing on one name fail the plan.
-- **A deploy story that works today.** The provider's `zip_deploy_file` publish path is broken
-  upstream for flex (its status poll 404s on healthy apps), and an ARM-native pull deploy cannot
-  work against keyless storage (one-deploy fetches `packageUri` anonymously; verified live). The
-  supported pattern is pushing the package with one-deploy from outside the resource after
-  apply. The examples build only the infrastructure; this repo's CI does the push in a deploy
-  stage of its own, with a fresh login: it zips each example's `app/` folder, pushes it with
-  `az functionapp deployment source config-zip`, and curls the endpoint until it answers.
-  `zip_deploy_file` stays as a passthrough for when upstream fixes it (a check steers you away
-  meanwhile). WebDeploy basic auth is off by default (the provider default is on); the
+- **Identity.** `identity` is the app's own identity: unset means SystemAssigned,
+  `{ type = "None" }` means none, and `UserAssigned` or `"SystemAssigned, UserAssigned"` take
+  `identity_ids`. The module also creates a user-assigned identity per app
+  (`create_user_assigned_identity`, default `true`), adds it to the app's identities and
+  authenticates storage with it. Unless `storage_authentication_type` sets it, storage auth
+  derives from the identities you ask for, not from the system-assigned default: the
+  module-created identity or `identity_ids` give `UserAssignedIdentity`, an `identity` type with
+  `SystemAssigned` gives `SystemAssignedIdentity` (the module grants nothing for an identity of
+  yours, and a check says so), and `create_user_assigned_identity = false` with `identity` unset
+  or `None` gives `StorageAccountConnectionString`, which needs keys on. The created storage
+  account has a system-assigned identity of its own unless `storage_account_identity` says
+  otherwise.
+- **Deployment.** The provider's `zip_deploy_file` publish path does not work for flex (its
+  status poll returns 404 on healthy apps), and an ARM-native pull deploy cannot work against
+  keyless storage (one-deploy fetches `packageUri` anonymously). Push the package with
+  one-deploy from outside the resource after apply. The examples build only the infrastructure;
+  this repo's CI does the push in a deploy stage of its own: it zips each example's `app/`
+  folder, pushes it with `az functionapp deployment source config-zip`, and checks the endpoint
+  answers. `zip_deploy_file` stays as a passthrough, and a check warns when it is set. WebDeploy basic auth is off by default (the provider default is on); the
   one-deploy push does not need it.
 - **Application Insights, Entra ID ingestion ready.** Pass the connection string and the module
   puts it in `site_config`. Add `app_insights_id` and `grant_app_insights_metrics_publisher` and
@@ -106,6 +115,41 @@ module "flex_function_app" {
   }
 }
 ```
+
+## Upgrading from 5.1.x to 5.2.0
+
+**System-assigned identities by default.** `identity` now follows the libre-devops standard: unset
+means SystemAssigned. Two resources gain a system-assigned identity in place on the next apply:
+
+- An app with `create_user_assigned_identity = false` and no `identity` had no identity. To keep it
+  without one, add this line to the app:
+
+  ```hcl
+  identity = { type = "None" }
+  ```
+
+- The storage account the module creates (`create_storage_account`, the default) had no identity.
+  To keep it without one, add this line to the app:
+
+  ```hcl
+  storage_account_identity = { type = "None" }
+  ```
+
+Storage auth does not change: it still derives from the module-created identity or the identity
+you set, so an app that used connection string auth because it had no identity keeps it. An app
+on the defaults (the module-created user-assigned identity, attached as
+`"SystemAssigned, UserAssigned"`) plans as it did on 5.1.x, apart from its storage account's new
+identity, and so does an app that sets `identity` with `create_user_assigned_identity = false`.
+
+`identity` no longer needs `create_user_assigned_identity = false`: the module-created identity is
+added to what `identity` gives and still authenticates storage. `identity = { type = "None" }` with
+the default `create_user_assigned_identity = true` leaves the app with the module-created identity
+only. The plan also checks `identity` and `storage_account_identity`: `type` must be `None`,
+`SystemAssigned`, `UserAssigned` or `"SystemAssigned, UserAssigned"`, `identity_ids` is required
+for a `UserAssigned` type and not allowed for the others, and `storage_account_identity` needs
+`create_storage_account = true`.
+
+The new `storage_account_identity_principal_ids` output gives the created accounts' principal ids.
 
 ## Upgrading from 5.0.0 to 5.1.0
 

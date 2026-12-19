@@ -30,29 +30,43 @@ locals {
     if a.create_storage_account || (a.storage_account_id != null && a.create_storage_container)
   }
 
-  # The identity the app runs and authenticates to storage with: module-created UAI by default
+  # The identity the app authenticates to storage with: module-created UAI by default
   # (system-assigned plus deploy-during-create is a bootstrap deadlock), or caller-supplied.
   uai_apps = { for k, a in var.function_apps : k => a if a.create_user_assigned_identity }
 
-  # Null means no identity at all (keys-on apps that want none: create_user_assigned_identity
-  # false with no identity block); the resource's identity block is dynamic on this.
+  # The created storage account's own identity, on the same convention as the app's: unset means
+  # SystemAssigned, storage_account_identity = { type = "None" } means none.
+  storage_identity_blocks = {
+    for k, a in local.storage_create_apps : k => (
+      a.storage_account_identity == null ? { type = "SystemAssigned", identity_ids = tolist(null) } :
+      a.storage_account_identity.type == "None" ? null : a.storage_account_identity
+    )
+  }
+
+  # The app's identity: system-assigned unless identity says otherwise, with the module-created
+  # user-assigned identity added when there is one. Null (identity = { type = "None" } and
+  # create_user_assigned_identity = false: keys-on apps that want none) means no identity block at
+  # all.
   identity_blocks = {
     for k, a in var.function_apps : k => (
-      a.identity != null ? a.identity :
       a.create_user_assigned_identity ? {
-        type         = "SystemAssigned, UserAssigned"
-        identity_ids = [azurerm_user_assigned_identity.this[k].id]
-      } : null
+        type         = a.identity == null || strcontains(try(a.identity.type, ""), "SystemAssigned") ? "SystemAssigned, UserAssigned" : "UserAssigned"
+        identity_ids = concat(coalesce(try(a.identity.identity_ids, null), []), [azurerm_user_assigned_identity.this[k].id])
+      } :
+      a.identity == null ? { type = "SystemAssigned", identity_ids = tolist(null) } :
+      a.identity.type == "None" ? null : a.identity
     )
   }
 
   # Storage auth derivation: explicit wins; else UAI when one is wired, else system-assigned when
-  # any identity exists, else connection string (an identity-less app has nothing else to auth with).
+  # the caller asked for a system-assigned identity, else connection string. The system-assigned
+  # default an unset identity gives is not used for storage: the module grants it nothing, and an
+  # app without identity has always derived connection string auth.
   storage_auth = {
     for k, a in var.function_apps : k => coalesce(
       a.storage_authentication_type,
       a.create_user_assigned_identity || try(a.identity.identity_ids, null) != null ? "UserAssignedIdentity" :
-      a.identity != null ? "SystemAssignedIdentity" : "StorageAccountConnectionString"
+      strcontains(try(a.identity.type, "None"), "SystemAssigned") ? "SystemAssignedIdentity" : "StorageAccountConnectionString"
     )
   }
 
@@ -212,6 +226,15 @@ resource "azurerm_storage_account" "this" {
   allow_nested_items_to_be_public   = false
   infrastructure_encryption_enabled = each.value.storage_infrastructure_encryption_enabled
   shared_access_key_enabled         = each.value.storage_shared_access_key_enabled
+
+  dynamic "identity" {
+    for_each = local.storage_identity_blocks[each.key] == null ? [] : [local.storage_identity_blocks[each.key]]
+
+    content {
+      type         = identity.value.type
+      identity_ids = identity.value.identity_ids
+    }
+  }
 
   # No network rules by default, deliberately, and IP allow-listing is NOT the answer: locking the
   # account to default Deny with the app's own possible outbound IPs allow-listed breaks BOTH the

@@ -144,7 +144,6 @@ module "flex_function_app" {
       storage_shared_access_key_enabled = true
       storage_authentication_type       = "StorageAccountConnectionString"
       create_user_assigned_identity     = false
-      identity                          = { type = "SystemAssigned" }
 
       always_ready = [
         { name = "http", instance_count = 1 }

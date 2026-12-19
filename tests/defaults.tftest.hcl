@@ -298,8 +298,8 @@ run "connection_string_auth" {
   }
 }
 
-# An identity-less app: keys-on with no identity block at all. Storage auth derives to
-# connection string and the resource carries no identity.
+# An identity-less app: keys-on, identity None and no module-created identity. Storage auth
+# derives to connection string and the resource carries no identity.
 run "no_identity_at_all" {
   command = apply
 
@@ -310,6 +310,7 @@ run "no_identity_at_all" {
         runtime_version                   = "3.12"
         storage_shared_access_key_enabled = true
         create_user_assigned_identity     = false
+        identity                          = { type = "None" }
       }
     }
   }
@@ -557,8 +558,9 @@ run "rejects_no_identity_byo_storage_without_key" {
   expect_failures = [var.function_apps]
 }
 
-# No identity at all on keyless created storage derives connection string auth, which a keyless
-# account cannot serve.
+# No module-created identity and identity unset (the system-assigned default, which storage auth
+# does not use) on keyless created storage derives connection string auth, which a keyless account
+# cannot serve.
 run "rejects_no_identity_keyless_storage" {
   command = plan
 
@@ -614,7 +616,7 @@ run "flags_byo_identity" {
 }
 
 # Rejects: bad runtime, both plan refs, bad memory, two storage shapes, keyless connection string,
-# CORS wildcard with credentials, identity alongside create_user_assigned_identity.
+# CORS wildcard with credentials.
 run "rejects_bad_runtime" {
   command = plan
 
@@ -707,15 +709,195 @@ run "rejects_cors_wildcard_with_credentials" {
   expect_failures = [var.function_apps]
 }
 
-run "rejects_identity_with_create_uai" {
+# An unset identity gives the app a system-assigned identity, but storage auth still derives from
+# the identities asked for: without the module-created identity it stays a connection string.
+run "unset_identity_keeps_connection_string_storage_auth" {
+  command = apply
+
+  variables {
+    function_apps = {
+      "func-sys-ldo-uks-tst-01" = {
+        runtime_name                      = "python"
+        runtime_version                   = "3.12"
+        storage_shared_access_key_enabled = true
+        create_user_assigned_identity     = false
+      }
+    }
+  }
+
+  assert {
+    condition     = azurerm_function_app_flex_consumption.this["func-sys-ldo-uks-tst-01"].identity[0].type == "SystemAssigned"
+    error_message = "An unset identity should mean SystemAssigned."
+  }
+
+  assert {
+    condition     = azurerm_function_app_flex_consumption.this["func-sys-ldo-uks-tst-01"].storage_authentication_type == "StorageAccountConnectionString"
+    error_message = "The system-assigned default should not change storage auth."
+  }
+}
+
+# The created storage account gets a system-assigned identity when storage_account_identity is unset.
+run "storage_account_identity_default" {
   command = plan
 
   variables {
     function_apps = {
-      bad = {
+      "func-st-ldo-uks-tst-01" = {
         runtime_name    = "python"
         runtime_version = "3.12"
-        identity        = { type = "SystemAssigned" }
+      }
+    }
+  }
+
+  assert {
+    condition     = azurerm_storage_account.this["func-st-ldo-uks-tst-01"].identity[0].type == "SystemAssigned"
+    error_message = "The created storage account should get a system-assigned identity by default."
+  }
+}
+
+# storage_account_identity = { type = "None" } leaves the created account without an identity block.
+run "storage_account_identity_none" {
+  command = plan
+
+  variables {
+    function_apps = {
+      "func-st-ldo-uks-tst-01" = {
+        runtime_name             = "python"
+        runtime_version          = "3.12"
+        storage_account_identity = { type = "None" }
+      }
+    }
+  }
+
+  assert {
+    condition     = length(azurerm_storage_account.this["func-st-ldo-uks-tst-01"].identity) == 0
+    error_message = "storage_account_identity None should omit the account's identity block."
+  }
+}
+
+run "rejects_storage_account_user_assigned_identity_without_ids" {
+  command = plan
+
+  variables {
+    function_apps = {
+      "func-st-ldo-uks-tst-01" = {
+        runtime_name             = "python"
+        runtime_version          = "3.12"
+        storage_account_identity = { type = "UserAssigned" }
+      }
+    }
+  }
+
+  expect_failures = [var.function_apps]
+}
+
+# storage_account_identity only applies to the account the module creates.
+run "rejects_storage_account_identity_without_created_account" {
+  command = plan
+
+  variables {
+    function_apps = {
+      "func-st-ldo-uks-tst-01" = {
+        runtime_name             = "python"
+        runtime_version          = "3.12"
+        create_storage_account   = false
+        storage_account_id       = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-shared/providers/Microsoft.Storage/storageAccounts/stshared"
+        storage_account_identity = { type = "None" }
+      }
+    }
+  }
+
+  expect_failures = [var.function_apps]
+}
+
+# Without the module-created identity, an unset identity still means SystemAssigned.
+run "system_assigned_without_module_identity" {
+  command = plan
+
+  variables {
+    function_apps = {
+      "func-sys-ldo-uks-tst-01" = {
+        create_user_assigned_identity     = false
+        storage_shared_access_key_enabled = true
+        runtime_name                      = "python"
+        runtime_version                   = "3.12"
+      }
+    }
+  }
+
+  assert {
+    condition     = azurerm_function_app_flex_consumption.this["func-sys-ldo-uks-tst-01"].identity[0].type == "SystemAssigned"
+    error_message = "An unset identity should mean SystemAssigned."
+  }
+}
+
+# identity = { type = "None" } drops the system-assigned identity; the module-created one stays.
+run "identity_none_keeps_module_identity" {
+  command = apply
+
+  variables {
+    function_apps = {
+      "func-none-ldo-uks-tst-01" = {
+        identity        = { type = "None" }
+        runtime_name    = "python"
+        runtime_version = "3.12"
+      }
+    }
+  }
+
+  assert {
+    condition     = azurerm_function_app_flex_consumption.this["func-none-ldo-uks-tst-01"].identity[0].type == "UserAssigned" && length(azurerm_function_app_flex_consumption.this["func-none-ldo-uks-tst-01"].identity[0].identity_ids) == 1
+    error_message = "identity None with the module-created identity should leave UserAssigned with that one id."
+  }
+}
+
+# A caller identity and the module-created identity combine.
+run "identity_combines_with_module_identity" {
+  command = apply
+
+  variables {
+    function_apps = {
+      "func-both-ldo-uks-tst-01" = {
+        identity        = { type = "UserAssigned", identity_ids = ["/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-ldo-uks-tst-001/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-caller"] }
+        runtime_name    = "python"
+        runtime_version = "3.12"
+      }
+    }
+  }
+
+  assert {
+    condition     = azurerm_function_app_flex_consumption.this["func-both-ldo-uks-tst-01"].identity[0].type == "UserAssigned" && length(azurerm_function_app_flex_consumption.this["func-both-ldo-uks-tst-01"].identity[0].identity_ids) == 2
+    error_message = "The caller's user-assigned identity and the module-created one should both be attached."
+  }
+}
+
+# A UserAssigned identity without identity_ids is refused at plan time.
+run "rejects_user_assigned_identity_without_ids" {
+  command = plan
+
+  variables {
+    function_apps = {
+      "func-bad-ldo-uks-tst-01" = {
+        identity        = { type = "UserAssigned" }
+        runtime_name    = "python"
+        runtime_version = "3.12"
+      }
+    }
+  }
+
+  expect_failures = [var.function_apps]
+}
+
+# identity_ids with a SystemAssigned identity is refused too.
+run "rejects_identity_ids_with_system_assigned" {
+  command = plan
+
+  variables {
+    function_apps = {
+      "func-bad-ldo-uks-tst-01" = {
+        identity        = { type = "SystemAssigned", identity_ids = ["/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-ldo-uks-tst-001/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-caller"] }
+        runtime_name    = "python"
+        runtime_version = "3.12"
       }
     }
   }
